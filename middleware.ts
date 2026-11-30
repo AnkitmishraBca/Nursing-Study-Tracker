@@ -17,6 +17,7 @@ const PUBLIC_PATHS = new Set<string>([
   '/api/auth/logout',
   '/api/auth/session',
   '/api/auth/bootstrap', // first-run password setup (SETUP_KEY se protected)
+  '/api/auth/diagnose', // DB diagnosis (khud SETUP_KEY / session se protected)
 ]);
 
 export async function middleware(req: NextRequest) {

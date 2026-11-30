@@ -30,10 +30,35 @@ function connectionString(): string {
   return url;
 }
 
+/**
+ * `?sslmode=require` ko URL se hata deta hai.
+ *
+ * KYUN: pg ke andar `config = Object.assign({}, config, parse(connectionString))` chalta hai —
+ * yaani connectionString se aaya `ssl` humare explicitly diye `ssl: { rejectUnauthorized: false }`
+ * ko OVERRIDE kar deta hai. Aur pg 8.2x me `sslmode=require` = verify-full (cert verification ON).
+ * Isliye URL me sslmode chhodne se SSL setting silently ignore ho jaati hai / handshake fail hota hai.
+ *
+ * Ab hum URL se sslmode hata kar SSL apne aap decide karte hain.
+ */
+export function normalizeConnectionString(raw: string): { url: string; hadSslmode: boolean } {
+  try {
+    const u = new URL(raw);
+    const hadSslmode = u.searchParams.has('sslmode');
+    if (hadSslmode) u.searchParams.delete('sslmode');
+    return { url: u.toString(), hadSslmode };
+  } catch {
+    return { url: raw, hadSslmode: /[?&]sslmode=/.test(raw) };
+  }
+}
+
 export function getPool(): Pool {
   if (globalForPg.__phase5Pool) return globalForPg.__phase5Pool;
 
-  const url = connectionString();
+  const raw = connectionString();
+  const { url, hadSslmode } = normalizeConnectionString(raw);
+  if (hadSslmode) {
+    console.warn('[phase5][pg] URL se ?sslmode hata diya (SSL hum khud set karte hain)');
+  }
   const isLocal = /localhost|127\.0\.0\.1/.test(url);
 
   const config: PoolConfig = {

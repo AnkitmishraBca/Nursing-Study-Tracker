@@ -46,9 +46,15 @@ export async function POST(req: NextRequest) {
   try {
     row = await getSecurityRow();
   } catch (err) {
-    console.error('[phase5][login] db error:', (err as Error).message);
+    const e = err as Error & { code?: string; errno?: string };
+    const code = e.code || e.errno || null;
+    console.error('[phase5][login] db error:', code, e.message);
     return NextResponse.json(
-      { ok: false, error: 'Database connect nahi hua. DATABASE_URL / 06_phase5.sql check kar.' },
+      {
+        ok: false,
+        error: `Database connect nahi hua${code ? ` (${code})` : ''}. Pura reason dekhne ke liye /api/auth/diagnose?key=<SETUP_KEY> khol.`,
+        code,
+      },
       { status: 500 }
     );
   }
