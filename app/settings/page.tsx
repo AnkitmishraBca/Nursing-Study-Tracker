@@ -5,7 +5,6 @@ import { AlarmClock, BellRing, BookOpenCheck, Cloud, CloudOff, RotateCcw, Volume
 import { localDate } from '@/lib/dates';
 import { makeInitialState } from '@/lib/seed';
 import { useStore } from '@/lib/store';
-import SecurityPanel from '@/components/security-panel';
 
 const DAYS = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
 
@@ -178,7 +177,6 @@ export default function SettingsPage() {
             </div>
             <p className="mt-3 text-[11px] text-slate-600">Reset sab sessions, notes, marks aur topics ke levels mita dega. Local date: {localDate()}</p>
           </section>
-          <SecurityPanel/>
         </div>
       </div>
     </div>
