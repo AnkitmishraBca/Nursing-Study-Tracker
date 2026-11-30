@@ -6,10 +6,12 @@ import { localDate } from './dates';
 import { makeInitialState, mergeSeed, uid } from './seed';
 import { recalcStats } from './stats';
 import type { Alarm, AppState, TimerMode, TimerState } from './types';
+import { dataKey } from '@/lib/device-profile';
 
-const STATE_KEY = 'nst-state-v1';
-const TIMER_KEY = 'nst-timer-v1';
-const WASTE_KEY = 'nst-waste-v1';
+const STATE_KEY = dataKey('nst-state-v1');
+const TIMER_KEY = dataKey('nst-timer-v1');
+const WASTE_KEY = dataKey('nst-waste-v1');
+
 const MIGRATED_KEY = 'nst-cloud-migrated-v1';
 export const CLOUD_SYNC = process.env.NEXT_PUBLIC_CLOUD_SYNC === 'true';
 
