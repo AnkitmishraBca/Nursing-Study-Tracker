@@ -54,6 +54,6 @@ export async function middleware(req: NextRequest) {
  */
 export const config = {
   matcher: [
-    '/((?!_next/static|_next/image|favicon.ico|icons/|images/|fonts/|manifest.webmanifest|robots.txt|sitemap.xml|sw.js|.*\\.(?:png|jpg|jpeg|gif|svg|ico|webp|avif|css|js|map|txt|xml|webmanifest|woff|woff2|ttf|otf)$).*)',
+    '/((?!_next/static|_next/image|favicon.ico|icons/|images/|fonts/|manifest.json|manifest.webmanifest|browserconfig.xml|robots.txt|sitemap.xml|sw.js|favicon.ico|.*\\.(?:png|jpg|jpeg|gif|svg|ico|webp|avif|css|js|map|txt|xml|webmanifest|woff|woff2|ttf|otf)$).*)',
   ],
 };

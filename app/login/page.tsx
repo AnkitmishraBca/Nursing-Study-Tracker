@@ -3,25 +3,29 @@
 /**
  * Phase 5 · /login
  * 2 tabs: "Token se Login" | "Password se Login"
- * Success par middleware ka `next` param ya "/" par redirect.
+ *
+ * NOTE (v2):
+ * - `useSearchParams` hata diya -> poora form server-side HTML me aata hai
+ *   (pehle SSR me sirf "Loading…" fallback dikh raha tha).
+ * - Page ko full-screen fixed overlay banaya -> tumhare root layout ka app shell
+ *   (nav / bottom bar / footer) login screen ke peeche chhup jaata hai.
+ *   Layout ko chhedne ki zaroorat nahi.
+ * - First run par "Pehla password" (SETUP_KEY) card.
  */
-import { Suspense, useEffect, useState } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useEffect, useState } from 'react';
+import { useRouter } from 'next/navigation';
 
 type Mode = 'token' | 'password';
 
-export default function LoginPage() {
-  return (
-    <Suspense fallback={<Shell><p style={s.muted}>Loading…</p></Shell>}>
-      <LoginForm />
-    </Suspense>
-  );
+function readNextParam(): string {
+  if (typeof window === 'undefined') return '/';
+  const next = new URLSearchParams(window.location.search).get('next');
+  return next && next.startsWith('/') && !next.startsWith('//') && !next.startsWith('/login') ? next : '/';
 }
 
-function LoginForm() {
+export default function LoginPage() {
   const router = useRouter();
-  const params = useSearchParams();
-  const nextPath = params.get('next') || '/';
+  const [nextPath, setNextPath] = useState('/');
 
   const [mode, setMode] = useState<Mode>('token');
   const [token, setToken] = useState('');
@@ -31,9 +35,21 @@ function LoginForm() {
   const [error, setError] = useState<string | null>(null);
   const [already, setAlready] = useState(false);
   const [setupRequired, setSetupRequired] = useState(false);
+  const [checked, setChecked] = useState(false);
 
-  // already logged in? seedha andar bhej do. First run? setup card dikhao.
+  // overlay ke peeche body scroll band
   useEffect(() => {
+    const prev = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    return () => {
+      document.body.style.overflow = prev;
+    };
+  }, []);
+
+  useEffect(() => {
+    const np = readNextParam();
+    setNextPath(np);
+
     let alive = true;
     fetch('/api/auth/session', { cache: 'no-store' })
       .then((r) => r.json())
@@ -41,26 +57,30 @@ function LoginForm() {
         if (!alive) return;
         if (d?.authenticated) {
           setAlready(true);
-          router.replace(nextPath);
+          router.replace(np);
           return;
         }
         if (d?.setupRequired) setSetupRequired(true);
       })
-      .catch(() => {});
+      .catch(() => {})
+      .finally(() => {
+        if (alive) setChecked(true);
+      });
     return () => {
       alive = false;
     };
-  }, [router, nextPath]);
+  }, [router]);
 
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
+      const payload = mode === 'token' ? { mode, token, next: nextPath } : { mode, password, next: nextPath };
       const res = await fetch('/api/auth/login', {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
-        body: JSON.stringify(mode === 'token' ? { mode, token, next: nextPath } : { mode, password, next: nextPath }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok || !data?.ok) {
@@ -76,105 +96,104 @@ function LoginForm() {
     }
   }
 
-  if (setupRequired) {
-    return (
-      <Shell>
-        <SetupForm nextPath={nextPath} />
-      </Shell>
-    );
-  }
-
   return (
-    <Shell>
-      <div style={s.badgeRow}>
-        <span style={s.badge}>Phase 5 · Login Protection</span>
-      </div>
+    <main style={s.overlay} data-phase5-login="">
+      <div style={s.glowA} aria-hidden />
+      <div style={s.glowB} aria-hidden />
 
-      <h1 style={s.h1}>Ruk ja bhai 🛑</h1>
-      <p style={s.sub}>
-        Pehle login kar. Session 24 ghante chalega — uske baad dobara yahi screen aayegi.
-      </p>
-
-      {/* tabs */}
-      <div style={s.tabs} role="tablist" aria-label="Login mode">
-        <Tab active={mode === 'token'} onClick={() => { setMode('token'); setError(null); }} icon="🔑">
-          Token se Login
-        </Tab>
-        <Tab active={mode === 'password'} onClick={() => { setMode('password'); setError(null); }} icon="🔒">
-          Password se Login
-        </Tab>
-      </div>
-
-      <form onSubmit={submit} style={s.form}>
-        {mode === 'token' ? (
-          <>
-            <label style={s.label} htmlFor="token">
-              Dynamic token
-            </label>
-            <input
-              id="token"
-              style={{ ...s.input, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', letterSpacing: '0.5px' }}
-              value={token}
-              onChange={(e) => setToken(e.target.value.trim())}
-              placeholder="nst_2f9a... (Settings se generate karo)"
-              autoComplete="off"
-              spellCheck={false}
-              autoFocus
-            />
-            <p style={s.hint}>
-              Naya token banate hi purana wala automatically invalid ho jaata hai.
-            </p>
-          </>
+      <section style={s.card}>
+        {setupRequired && checked ? (
+          <SetupForm nextPath={nextPath} />
         ) : (
           <>
-            <label style={s.label} htmlFor="password">
-              Password
-            </label>
-            <div style={s.passWrap}>
-              <input
-                id="password"
-                style={{ ...s.input, paddingRight: 52 }}
-                type={showPass ? 'text' : 'password'}
-                value={password}
-                onChange={(e) => setPassword(e.target.value)}
-                placeholder="Tera permanent password"
-                autoComplete="current-password"
-                autoFocus
-              />
-              <button
-                type="button"
-                onClick={() => setShowPass((v) => !v)}
-                style={s.eye}
-                aria-label={showPass ? 'Password hide karo' : 'Password dikhao'}
-              >
-                {showPass ? '🙈' : '👁️'}
-              </button>
+            <div style={s.badgeRow}>
+              <span style={s.badge}>Phase 5 · Login Protection</span>
             </div>
-            <p style={s.hint}>
-              Password bhool gaya? Token se login kar, phir Settings me naya password set kar.
+
+            <h1 style={s.h1}>Ruk ja bhai 🛑</h1>
+            <p style={s.sub}>
+              Pehle login kar. Session 24 ghante chalega — uske baad dobara yahi screen aayegi.
+            </p>
+
+            <div style={s.tabs} role="tablist" aria-label="Login mode">
+              <Tab active={mode === 'token'} onClick={() => { setMode('token'); setError(null); }} icon="🔑">
+                Token se Login
+              </Tab>
+              <Tab active={mode === 'password'} onClick={() => { setMode('password'); setError(null); }} icon="🔒">
+                Password se Login
+              </Tab>
+            </div>
+
+            <form onSubmit={submit} style={s.form}>
+              {mode === 'token' ? (
+                <>
+                  <label style={s.label} htmlFor="token">Dynamic token</label>
+                  <input
+                    id="token"
+                    style={{ ...s.input, fontFamily: 'ui-monospace, SFMono-Regular, Menlo, monospace', letterSpacing: '0.5px' }}
+                    value={token}
+                    onChange={(e) => setToken(e.target.value.trim())}
+                    placeholder="nst_2f9a... (Settings se generate karo)"
+                    autoComplete="off"
+                    spellCheck={false}
+                    autoFocus
+                  />
+                  <p style={s.hint}>Naya token banate hi purana wala automatically invalid ho jaata hai.</p>
+                </>
+              ) : (
+                <>
+                  <label style={s.label} htmlFor="password">Password</label>
+                  <div style={s.passWrap}>
+                    <input
+                      id="password"
+                      style={{ ...s.input, paddingRight: 52 }}
+                      type={showPass ? 'text' : 'password'}
+                      value={password}
+                      onChange={(e) => setPassword(e.target.value)}
+                      placeholder="Tera permanent password"
+                      autoComplete="current-password"
+                      autoFocus
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPass((v) => !v)}
+                      style={s.eye}
+                      aria-label={showPass ? 'Password hide karo' : 'Password dikhao'}
+                    >
+                      {showPass ? '🙈' : '👁️'}
+                    </button>
+                  </div>
+                  <p style={s.hint}>Password bhool gaya? Token se login kar, phir Settings me naya password set kar.</p>
+                </>
+              )}
+
+              {error && (
+                <div style={s.error} role="alert">{error}</div>
+              )}
+
+              <button
+                type="submit"
+                disabled={busy || (mode === 'token' ? !token : !password)}
+                style={{ ...s.button, opacity: busy || (mode === 'token' ? !token : !password) ? 0.55 : 1 }}
+              >
+                {busy ? 'Check kar raha hoon…' : mode === 'token' ? 'Token se andar jao →' : 'Password se andar jao →'}
+              </button>
+            </form>
+
+            <p style={s.foot}>
+              {already
+                ? 'Session pehle se valid hai — redirect kar raha hoon…'
+                : 'HTTP-Only cookie · 24 hour session · bcrypt hashed password'}
             </p>
           </>
         )}
+      </section>
 
-        {error && (
-          <div style={s.error} role="alert">
-            {error}
-          </div>
-        )}
-
-        <button
-          type="submit"
-          disabled={busy || (mode === 'token' ? !token : !password)}
-          style={{ ...s.button, opacity: busy || (mode === 'token' ? !token : !password) ? 0.55 : 1 }}
-        >
-          {busy ? 'Check kar raha hoon…' : mode === 'token' ? 'Token se andar jao →' : 'Password se andar jao →'}
-        </button>
-      </form>
-
-      <p style={s.foot}>
-        {already ? 'Session pehle se valid hai — redirect kar raha hoon…' : 'HTTP-Only cookie · 24 hour session · bcrypt hashed password'}
-      </p>
-    </Shell>
+      <p style={s.credit}>Made by 💖 Ankit</p>
+      <noscript>
+        <p style={s.credit}>Login ke liye JavaScript chahiye — browser me JS on kar.</p>
+      </noscript>
+    </main>
   );
 }
 
@@ -191,8 +210,14 @@ function SetupForm({ nextPath }: { nextPath: string }) {
   async function submit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (password.length < 8) return setError('Password kam se kam 8 characters ka rakho.');
-    if (password !== confirm) return setError('Confirm password match nahi kar raha.');
+    if (password.length < 8) {
+      setError('Password kam se kam 8 characters ka rakho.');
+      return;
+    }
+    if (password !== confirm) {
+      setError('Confirm password match nahi kar raha.');
+      return;
+    }
     setBusy(true);
     try {
       const res = await fetch('/api/auth/bootstrap', {
@@ -223,8 +248,8 @@ function SetupForm({ nextPath }: { nextPath: string }) {
       </div>
       <h1 style={s.h1}>Pehla password 🔐</h1>
       <p style={s.sub}>
-        Abhi na token hai na password. Ek baar password set ho jaye, phir hamesha usi se (ya token se) login
-        hoga. Setup ke liye <code style={s.codeInline}>SETUP_KEY</code> chahiye — wo Vercel env variable me hai.
+        Abhi na token hai na password. Ek baar password set ho jaye, phir hamesha usi se (ya token se) login hoga.
+        Setup ke liye <code style={s.codeInline}>SETUP_KEY</code> chahiye — wo Vercel env variable me hai.
       </p>
       <form onSubmit={submit} style={s.form}>
         <label style={s.label} htmlFor="setupKey">SETUP_KEY</label>
@@ -267,16 +292,6 @@ function SetupForm({ nextPath }: { nextPath: string }) {
 
 /* ------------------------------- UI bits ------------------------------- */
 
-function Shell({ children }: { children: React.ReactNode }) {
-  return (
-    <main style={s.page}>
-      <div style={s.glowA} aria-hidden />
-      <div style={s.glowB} aria-hidden />
-      <section style={s.card}>{children}</section>
-    </main>
-  );
-}
-
 function Tab({
   active,
   onClick,
@@ -303,17 +318,20 @@ function Tab({
 }
 
 const s: Record<string, React.CSSProperties> = {
-  page: {
+  overlay: {
+    // full-screen overlay: app shell (nav/footer) iske peeche chhup jaata hai
+    position: 'fixed',
+    inset: 0,
+    zIndex: 2147483000,
     minHeight: '100vh',
+    overflowY: 'auto',
     display: 'grid',
     placeItems: 'center',
-    padding: '32px 18px',
+    padding: '28px 16px',
     background: 'radial-gradient(1200px 600px at 20% -10%, #101a2e 0%, #07070c 55%, #050509 100%)',
     color: '#e8ecf6',
     fontFamily:
       'ui-sans-serif, system-ui, -apple-system, Segoe UI, Roboto, "Helvetica Neue", Arial, sans-serif',
-    position: 'relative',
-    overflow: 'hidden',
   },
   glowA: {
     position: 'absolute',
@@ -324,6 +342,7 @@ const s: Record<string, React.CSSProperties> = {
     top: -120,
     left: -80,
     filter: 'blur(10px)',
+    pointerEvents: 'none',
   },
   glowB: {
     position: 'absolute',
@@ -334,6 +353,7 @@ const s: Record<string, React.CSSProperties> = {
     bottom: -160,
     right: -120,
     filter: 'blur(10px)',
+    pointerEvents: 'none',
   },
   card: {
     position: 'relative',
@@ -344,7 +364,6 @@ const s: Record<string, React.CSSProperties> = {
     background: 'linear-gradient(180deg, rgba(20,24,38,0.92), rgba(11,13,22,0.94))',
     border: '1px solid rgba(120,140,180,0.20)',
     boxShadow: '0 30px 80px -30px rgba(0,0,0,0.9), inset 0 1px 0 rgba(255,255,255,0.05)',
-    backdropFilter: 'blur(14px)',
   },
   badgeRow: { display: 'flex', marginBottom: 14 },
   badge: {
@@ -449,5 +468,5 @@ const s: Record<string, React.CSSProperties> = {
     borderRadius: 5,
     background: 'rgba(255,255,255,0.07)',
   },
-  muted: { color: '#94a3b8', fontSize: 13 },
+  credit: { position: 'absolute', bottom: 14, left: 0, right: 0, textAlign: 'center', fontSize: 10.5, color: '#475569', margin: 0 },
 };
