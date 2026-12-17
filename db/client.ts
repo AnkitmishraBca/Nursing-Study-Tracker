@@ -16,7 +16,7 @@ function createClient(): PgClient {
     connect_timeout: 10,
     idle_timeout: 10,
     max_lifetime: 60,
-    keep_alive: 30,
+    keep_alive: 5,
   });
 }
 
@@ -62,10 +62,30 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   ]).finally(() => clearTimeout(timer!));
 }
 
+function isRetryableConnectionError(error: unknown): boolean {
+  if (error instanceof DatabaseTimeoutError) return true;
+  const parts: string[] = [];
+  let current: unknown = error;
+  for (let depth = 0; current && depth < 4; depth += 1) {
+    if (typeof current === 'object') {
+      const item = current as { code?: unknown; message?: unknown; cause?: unknown };
+      if (item.code) parts.push(String(item.code));
+      if (item.message) parts.push(String(item.message));
+      current = item.cause;
+    } else {
+      parts.push(String(current));
+      break;
+    }
+  }
+  return /CONNECTION_DESTROYED|CONNECTION_CLOSED|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|connection terminated|database liveness check timed out|database operation timed out/i.test(parts.join(' '));
+}
+
+const retryDelay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
 /**
- * Check liveness, then perform the operation. Any failed/timeout attempt recycles
- * the singleton pool and retries once on a fresh postgres.js client. The route is
- * bounded so a dead pooler socket cannot leave the browser request pending forever.
+ * Check liveness, then perform the operation. Transient connection/timeout errors
+ * recycle the singleton pool and retry once on a fresh postgres.js client. The
+ * route is bounded so a dead pooler socket cannot leave the browser request pending forever.
  */
 export async function runWithDb<T>(operation: (db: Database) => Promise<T>): Promise<T> {
   if (!isDbConfigured) throw new Error('DATABASE_URL is not configured');
@@ -79,7 +99,10 @@ export async function runWithDb<T>(operation: (db: Database) => Promise<T>): Pro
       return await withTimeout(operation(getDbInstance()), Math.min(6000, remaining()), 'Database operation');
     } catch (error) {
       lastError = error;
+      if (!isRetryableConnectionError(error)) break;
       await recycleDbClient();
+      if (attempt === 1) break;
+      await retryDelay(200);
     }
   }
   if (lastError instanceof Error) throw lastError;
