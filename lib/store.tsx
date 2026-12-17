@@ -89,12 +89,18 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const alarmRef = useRef<ActiveAlarm | null>(null);
   const dirtyRef = useRef(false);
   const skipSyncRef = useRef(false);
+  const latestStateRef = useRef(state);
+  const saveVersionRef = useRef(0);
+  const inFlightRef = useRef(0);
+  const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const saveRef = useRef<(keepalive: boolean) => void>(() => {});
   const snoozeUntilRef = useRef<number | null>(null);
   const firedMinuteRef = useRef<string | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   useEffect(() => {
     stateRef.current = state;
+    latestStateRef.current = state;
   }, [state]);
   useEffect(() => {
     alarmRef.current = activeAlarm;
@@ -131,12 +137,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (storedWaste?.category) setWaste(storedWaste);
 
       if (CLOUD_SYNC) {
+        const versionAtRequestStart = saveVersionRef.current;
         try {
           const response = await fetch('/api/state', { cache: 'no-store' });
           if (!response.ok) throw new Error(`HTTP ${response.status}`);
           const remote = (await response.json()) as AppState;
           if (remote?.settings && Array.isArray(remote.subjects)) {
             if (!cancelled) {
+              // A local edit or save that happened while GET was pending is newer than
+              // the remote snapshot; never replace it with that stale response.
+              if (saveVersionRef.current !== versionAtRequestStart || dirtyRef.current || inFlightRef.current > 0) {
+                setReady(true);
+                return;
+              }
               const migrated = localStorage.getItem(MIGRATED_KEY) === '1';
               const localHasData = Boolean(
                 local &&
@@ -175,6 +188,38 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   // ---------- persist + debounced cloud snapshot ----------
+  const saveSnapshot = useCallback((keepalive: boolean) => {
+    if (!CLOUD_SYNC || !dirtyRef.current) return;
+    const snapshot = latestStateRef.current;
+    const version = saveVersionRef.current;
+    inFlightRef.current += 1;
+    void fetch('/api/state', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(snapshot),
+      ...(keepalive ? { keepalive: true } : {}),
+    }).then((response) => {
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      if (saveVersionRef.current === version) {
+        dirtyRef.current = false;
+        setSyncStatus('cloud');
+      }
+    }).catch(() => {
+      if (saveVersionRef.current === version) setSyncStatus('error');
+    }).finally(() => {
+      inFlightRef.current = Math.max(0, inFlightRef.current - 1);
+      // If edits landed during the request, schedule the newest snapshot too.
+      if (dirtyRef.current && saveVersionRef.current !== version && ready) {
+        if (debounceRef.current) clearTimeout(debounceRef.current);
+        debounceRef.current = setTimeout(() => saveSnapshotRef.current(false), 250);
+      }
+    });
+  }, [ready]);
+
+  const saveSnapshotRef = useRef(saveSnapshot);
+  useEffect(() => { saveSnapshotRef.current = saveSnapshot; }, [saveSnapshot]);
+  useEffect(() => { saveRef.current = saveSnapshot; }, [saveSnapshot]);
+
   useEffect(() => {
     if (!ready) return;
     try {
@@ -188,22 +233,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     setSyncStatus('saving');
-    const handle = setTimeout(async () => {
-      try {
-        const response = await fetch('/api/state', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(state),
-        });
-        if (!response.ok) throw new Error(`HTTP ${response.status}`);
-        dirtyRef.current = false;
-        setSyncStatus('cloud');
-      } catch {
-        setSyncStatus('error');
-      }
-    }, 900);
-    return () => clearTimeout(handle);
+    if (debounceRef.current) clearTimeout(debounceRef.current);
+    debounceRef.current = setTimeout(() => saveSnapshotRef.current(false), 250);
+    return () => {
+      if (debounceRef.current) clearTimeout(debounceRef.current);
+    };
   }, [state, ready]);
+
+  // Flush the newest snapshot before the page is hidden or unloaded. keepalive
+  // allows the request to outlive this document; localStorage remains a fallback.
+  useEffect(() => {
+    if (!CLOUD_SYNC || !ready) return;
+    const flush = () => {
+      if (debounceRef.current) {
+        clearTimeout(debounceRef.current);
+        debounceRef.current = null;
+      }
+      if (dirtyRef.current) saveRef.current(true);
+    };
+    const onVisibilityChange = () => { if (document.visibilityState === 'hidden') flush(); };
+    window.addEventListener('pagehide', flush);
+    window.addEventListener('beforeunload', flush);
+    document.addEventListener('visibilitychange', onVisibilityChange);
+    return () => {
+      window.removeEventListener('pagehide', flush);
+      window.removeEventListener('beforeunload', flush);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
+    };
+  }, [ready]);
 
   const showToast = useCallback((message: string) => {
     setToast(message);
@@ -213,11 +270,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const update = useCallback((recipe: (draft: AppState) => void) => {
     dirtyRef.current = true;
+    saveVersionRef.current += 1;
     if (CLOUD_SYNC) setSyncStatus('saving');
     setState((prev) => {
       const next = structuredClone(prev) as AppState;
       recipe(next);
       next.stats = recalcStats(next);
+      // Keep the unload flush snapshot current even before effects run.
+      latestStateRef.current = next;
+      stateRef.current = next;
       return next;
     });
   }, []);
