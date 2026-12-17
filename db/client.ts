@@ -12,9 +12,10 @@ type PgClient = ReturnType<typeof postgres>;
 function createClient(): PgClient {
   return postgres(url!, {
     prepare: false, // required for Supabase transaction pooler
+    ssl: 'require', // encrypt the PostgreSQL connection to Supabase
     max: 1,
-    connect_timeout: 10,
-    idle_timeout: 10,
+    connect_timeout: 5,
+    idle_timeout: 5,
     max_lifetime: 60,
     keep_alive: 5,
   });
