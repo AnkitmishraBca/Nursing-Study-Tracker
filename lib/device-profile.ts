@@ -1,21 +1,21 @@
 /**
  * Multi-profile (bina login) — har profile ka data bilkul alag.
  *
- * Idea:
- *   localStorage me ek "profile index" + har profile ka apna data key.
- *     nt:profiles        -> [{ id, name, createdAt }]
- *     nt:profile:active  -> 'p_a1b2c3'
- *     nt:data:p_a1b2c3   -> us profile ka poora app data (tumhara store yahi key use kare)
+ * localStorage layout:
+ *   nt:profiles                       -> [{ id, name, createdAt }]
+ *   nt:profile:active                 -> 'default' | 'p_xxxxxxxx'
+ *   nt:data:<profileId>:<label>       -> us profile ka data (state / timer / waste …)
  *
- *   Profile switch = active id badalna + page reload (store nayi key se load ho jaata hai).
+ * Store me usage (same rehta hai, sirf ek line):
+ *   const STATE_KEY = dataKey('nst-state-v1');   // -> nt:data:default:nst-state-v1
+ *   const TIMER_KEY = dataKey('nst-timer-v1');
+ *   const WASTE_KEY = dataKey('nst-waste-v1');
  *
- * Dost ko app de rahe ho?
- *   - Uske phone/browser me app kholega -> uska localStorage khali -> uske apne profiles,
- *     tumhara data use nahi milega (automatic isolation).
- *   - Tumhara phone use kar raha hai? -> Settings me "Naya profile" banao (jaise "Guest"),
- *     uska data alag rahega. Wapas apna profile select karo -> tumhara data wapas.
+ * IMPORTANT: `label` hi pass karna hai (jaise 'nst-state-v1'). Profile khud active
+ * profile se aata hai. Pehle is function me label ko profileId samajh liya gaya tha,
+ * isliye saare profile ek hi key use kar rahe the — ab fix hai.
  *
- * SSR safe: server par localStorage nahi hota, isliye sab functions 'default' dete hain.
+ * Purana data (plain 'nst-state-v1') automatic migrate ho jaata hai — kuch nahi karna.
  */
 
 export type Profile = { id: string; name: string; createdAt: number };
@@ -46,8 +46,8 @@ function write(key: string, value: unknown) {
 }
 
 function randomId(): string {
-  const c = globalThis.crypto;
-  if (c && 'randomUUID' in c) return 'p_' + c.randomUUID().slice(0, 8);
+  const c = globalThis.crypto as Crypto | undefined;
+  if (c && typeof c.randomUUID === 'function') return 'p_' + c.randomUUID().slice(0, 8);
   return 'p_' + Math.random().toString(36).slice(2, 10);
 }
 
@@ -55,8 +55,7 @@ function randomId(): string {
 
 export function listProfiles(): Profile[] {
   const list = read<Profile[]>(INDEX_KEY, []);
-  if (list.length > 0) return list;
-  // pehli baar: default profile banao
+  if (Array.isArray(list) && list.length > 0) return list;
   const first: Profile = { id: 'default', name: 'Mera plan', createdAt: Date.now() };
   write(INDEX_KEY, [first]);
   write(ACTIVE_KEY, first.id);
@@ -72,12 +71,52 @@ export function getActiveProfileId(): string {
 
 export function getActiveProfile(): Profile {
   const id = getActiveProfileId();
-  return listProfiles().find((p) => p.id === id) as Profile;
+  const profiles = listProfiles();
+  return profiles.find((p) => p.id === id) ?? profiles[0];
 }
 
-/** Tumhara store persist me yahi key use kare: `name: dataKey()` */
-export function dataKey(profileId: string = getActiveProfileId()): string {
+/**
+ * Store ke liye key: `dataKey('nst-state-v1')` -> `nt:data:default:nst-state-v1`.
+ * Pehli baar chalne par purana plain key ('nst-state-v1') automatic copy ho jaata hai,
+ * taaki tumhara existing data gayab na ho.
+ */
+export function dataKey(label?: string): string {
+  const id = getActiveProfileId();
+  const key = DATA_PREFIX + id + (label ? ':' + label : '');
+  if (isBrowser() && label) legacyCopyForDefault(label, key);
+  return key;
+}
+
+/** purana plain key -> naya profile key (sirf default profile, sirf ek baar) */
+function legacyCopyForDefault(label: string, newKey: string) {
+  try {
+    if (getActiveProfileId() !== 'default') return;
+    if (window.localStorage.getItem(newKey)) return; // already hai
+    const old = window.localStorage.getItem(label);
+    if (old) window.localStorage.setItem(newKey, old);
+  } catch {
+    /* ignore */
+  }
+}
+
+function keyPrefix(profileId: string): string {
   return DATA_PREFIX + profileId;
+}
+
+/** Us profile ke saare data keys (state/timer/waste/…) */
+function keysOfProfile(profileId: string): string[] {
+  if (!isBrowser()) return [];
+  const prefix = keyPrefix(profileId);
+  const out: string[] = [];
+  try {
+    for (let i = 0; i < window.localStorage.length; i += 1) {
+      const k = window.localStorage.key(i);
+      if (k && (k === prefix || k.startsWith(prefix + ':'))) out.push(k);
+    }
+  } catch {
+    /* ignore */
+  }
+  return out;
 }
 
 export function createProfile(name: string): Profile {
@@ -94,18 +133,26 @@ export function renameProfile(id: string, name: string) {
   );
 }
 
-/** Profile + uska data dono delete. Last profile delete nahi hota. */
+/** Profile + uska poora data delete. Last profile delete nahi hota. */
 export function deleteProfile(id: string): boolean {
   const profiles = listProfiles();
   if (profiles.length <= 1) return false;
-  if (isBrowser()) window.localStorage.removeItem(DATA_PREFIX + id);
+  if (isBrowser()) {
+    keysOfProfile(id).forEach((k) => {
+      try {
+        window.localStorage.removeItem(k);
+      } catch {
+        /* ignore */
+      }
+    });
+  }
   const left = profiles.filter((p) => p.id !== id);
   write(INDEX_KEY, left);
   if (read<string>(ACTIVE_KEY, '') === id) write(ACTIVE_KEY, left[0].id);
   return true;
 }
 
-/** Switch karke reload — store naye data key se fresh load hoga. */
+/** Switch karke reload — store naye keys se fresh load hoga. */
 export function switchProfile(id: string) {
   write(ACTIVE_KEY, id);
   if (isBrowser()) window.location.reload();
@@ -113,42 +160,72 @@ export function switchProfile(id: string) {
 
 /* --------------------------- export / import ---------------------------- */
 
+type ExportPayload = {
+  v: 2;
+  name: string;
+  exportedAt: string;
+  /** label -> raw localStorage string (nst-state-v1 etc.) */
+  data: Record<string, string>;
+};
+
 /** Poora profile data ek code (base64) me — dusre phone me paste kar sakte ho. */
 export function exportProfileCode(profileId: string = getActiveProfileId()): string {
   if (!isBrowser()) return '';
-  const data = window.localStorage.getItem(DATA_PREFIX + profileId) ?? '{}';
-  const payload = JSON.stringify({
-    v: 1,
-    name: getActiveProfile().name,
-    exportedAt: new Date().toISOString(),
-    data: JSON.parse(data),
+  const profile = listProfiles().find((p) => p.id === profileId) ?? getActiveProfile();
+  const prefix = keyPrefix(profileId);
+  const data: Record<string, string> = {};
+  keysOfProfile(profileId).forEach((k) => {
+    const label = k === prefix ? 'state' : k.slice(prefix.length + 1);
+    const raw = window.localStorage.getItem(k);
+    if (raw !== null) data[label] = raw;
   });
-  // unicode-safe base64
-  return btoa(unescape(encodeURIComponent(payload)));
+  const payload: ExportPayload = {
+    v: 2,
+    name: profile.name,
+    exportedAt: new Date().toISOString(),
+    data,
+  };
+  const json = JSON.stringify(payload);
+  // unicode-safe base64 (bade data par stack overflow na ho, isliye chunked)
+  const bytes = new TextEncoder().encode(json);
+  let bin = '';
+  const CHUNK = 0x8000;
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    bin += String.fromCharCode(...Array.from(bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(bin);
 }
 
 /** Import karke NAYA profile banao (purana data safe rehta hai). */
 export function importProfileCode(code: string): Profile {
-  const json = decodeURIComponent(escape(atob(code.trim())));
-  const parsed = JSON.parse(json) as { name?: string; data?: unknown };
+  const bin = atob(code.trim());
+  const bytes = Uint8Array.from(bin, (c) => c.charCodeAt(0));
+  const parsed = JSON.parse(new TextDecoder().decode(bytes)) as ExportPayload;
+
   const profile = createProfile((parsed.name || 'Imported') + ' (imported)');
-  write(DATA_PREFIX + profile.id, parsed.data ?? {});
+  const prefix = keyPrefix(profile.id);
+  Object.entries(parsed.data || {}).forEach(([label, raw]) => {
+    const key = label === 'state' ? prefix : `${prefix}:${label}`;
+    try {
+      window.localStorage.setItem(key, raw);
+    } catch {
+      /* ignore */
+    }
+  });
   return profile;
 }
 
 /* ------------------------------ migration ------------------------------- */
 
 /**
- * Purana data (ek hi key me) naye profile system me le aao.
- * Apni purani persist key ka naam daalo, e.g.:
- *   migrateLegacyKey('study-tracker-storage')  // ya jo bhi tumhare store me `name:` tha
- * Ek baar chalao, phir dekh lo data aa gaya.
+ * Purana data (plain key) naye profile system me le aao — manual version.
+ * Store ke dataKey() se automatic bhi ho jaata hai, ye sirf backup/extra hai.
  */
 export function migrateLegacyKey(legacyKey: string): boolean {
   if (!isBrowser()) return false;
   const legacy = window.localStorage.getItem(legacyKey);
   if (!legacy) return false;
-  const target = dataKey('default');
+  const target = keyPrefix('default') + ':' + legacyKey;
   if (!window.localStorage.getItem(target)) window.localStorage.setItem(target, legacy);
   return true;
 }
