@@ -11,18 +11,19 @@
     "seed:sql": "node scripts/generate-seed.mjs"
   },
   "dependencies": {
+    "@vercel/functions": "^3.13.0",
     "drizzle-orm": "^0.38.4",
     "html2canvas": "^1.4.1",
     "jspdf": "^4.2.1",
     "lucide-react": "^0.468.0",
     "next": "14.2.35",
     "pg": "^8.11.5",
-    "postgres": "^3.4.5",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
     "@types/node": "^20.17.10",
+    "@types/pg": "^8.23.1",
     "@types/react": "^18.3.18",
     "@types/react-dom": "^18.3.5",
     "autoprefixer": "^10.4.20",
