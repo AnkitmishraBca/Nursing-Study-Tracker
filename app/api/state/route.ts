@@ -7,11 +7,15 @@ import { makeInitialState } from '@/lib/seed';
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 export const preferredRegion = 'syd1';
+export const maxDuration = 20;
 
 function dbError(error: unknown) {
   const timedOut = error instanceof DatabaseTimeoutError;
+  const item = error && typeof error === 'object' ? error as { code?: unknown; cause?: { code?: unknown } } : null;
   const message = error instanceof Error ? error.message : 'Database request failed';
-  return NextResponse.json({ error: message }, { status: timedOut ? 504 : 500 });
+  const codeValue = item?.code ?? item?.cause?.code;
+  const code = codeValue ? String(codeValue) : timedOut ? 'DB_TIMEOUT' : 'DB_ERROR';
+  return NextResponse.json({ error: message, code }, { status: timedOut ? 504 : 500 });
 }
 
 export async function GET() {
