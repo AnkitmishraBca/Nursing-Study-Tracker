@@ -18,6 +18,7 @@ function createClient(): PgClient {
     idle_timeout: 5,
     max_lifetime: 60,
     keep_alive: 5,
+    fetch_types: false,
   });
 }
 
@@ -84,27 +85,35 @@ function isRetryableConnectionError(error: unknown): boolean {
 const retryDelay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /**
- * Check liveness, then perform the operation. Transient connection/timeout errors
- * recycle the singleton pool and retry once on a fresh postgres.js client. The
- * route is bounded so a dead pooler socket cannot leave the browser request pending forever.
+ * State sync gets a fresh one-request postgres.js client. This avoids reusing a
+ * socket across Vercel suspension and keeps concurrent state requests from sharing
+ * a max:1 connection. Transient connection/timeout errors retry once on a new client.
  */
 export async function runWithDb<T>(operation: (db: Database) => Promise<T>): Promise<T> {
   if (!isDbConfigured) throw new Error('DATABASE_URL is not configured');
   let lastError: unknown;
   const deadline = Date.now() + 13_000;
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    let attemptClient: PgClient | null = null;
+    let retrying = false;
     try {
       const remaining = () => Math.max(1, deadline - Date.now());
-      const sql = getClient();
-      await withTimeout(sql`SELECT 1`.then(() => undefined), Math.min(1500, remaining()), 'Database liveness check');
-      return await withTimeout(operation(getDbInstance()), Math.min(6000, remaining()), 'Database operation');
+      // State requests use a fresh, single-use client so a socket retained across
+      // Vercel suspension cannot be reused. Preflight and app queries share it.
+      attemptClient = createClient();
+      const db = drizzle(attemptClient, { schema });
+      await withTimeout(attemptClient`SELECT 1`.then(() => undefined), Math.min(4000, remaining()), 'Database liveness check');
+      return await withTimeout(operation(db), Math.min(7000, remaining()), 'Database operation');
     } catch (error) {
       lastError = error;
-      if (!isRetryableConnectionError(error)) break;
-      await recycleDbClient();
-      if (attempt === 1) break;
-      await retryDelay(200);
+      if (!isRetryableConnectionError(error) || attempt === 1) break;
+      retrying = true;
+    } finally {
+      if (attemptClient) {
+        try { await attemptClient.end({ timeout: 0 }); } catch { /* connection already failed */ }
+      }
     }
+    if (retrying) await retryDelay(200);
   }
   if (lastError instanceof Error) throw lastError;
   throw new Error('Database operation failed');
