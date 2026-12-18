@@ -6,6 +6,7 @@ import { makeInitialState } from '@/lib/seed';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+export const preferredRegion = 'syd1';
 
 function dbError(error: unknown) {
   const timedOut = error instanceof DatabaseTimeoutError;
@@ -19,17 +20,17 @@ export async function GET() {
     const snapshot = await runWithDb(async (db) => {
       const [settings] = await db.select().from(s.userSettings).where(eq(s.userSettings.userId, 'me')).limit(1);
       const [stats] = await db.select().from(s.userStats).where(eq(s.userStats.userId, 'me')).limit(1);
-      const [subjects, topics, study, waste, marks, alarms, notes, health, mocks] = await Promise.all([
-        db.select().from(s.subjects).where(eq(s.subjects.userId, 'me')),
-        db.select().from(s.topics).where(eq(s.topics.userId, 'me')),
-        db.select().from(s.studySessions).where(eq(s.studySessions.userId, 'me')),
-        db.select().from(s.wasteSessions).where(eq(s.wasteSessions.userId, 'me')),
-        db.select().from(s.calendarMarks).where(eq(s.calendarMarks.userId, 'me')),
-        db.select().from(s.alarms).where(eq(s.alarms.userId, 'me')),
-        db.select().from(s.notes).where(eq(s.notes.userId, 'me')),
-        db.select().from(s.healthLogs).where(eq(s.healthLogs.userId, 'me')),
-        db.select().from(s.mockTests).where(eq(s.mockTests.userId, 'me')),
-      ]);
+      // Keep these reads sequential: postgres.js can pipeline concurrent queries
+      // on a busy connection, which is unsafe with Supavisor transaction pooling.
+      const subjects = await db.select().from(s.subjects).where(eq(s.subjects.userId, 'me'));
+      const topics = await db.select().from(s.topics).where(eq(s.topics.userId, 'me'));
+      const study = await db.select().from(s.studySessions).where(eq(s.studySessions.userId, 'me'));
+      const waste = await db.select().from(s.wasteSessions).where(eq(s.wasteSessions.userId, 'me'));
+      const marks = await db.select().from(s.calendarMarks).where(eq(s.calendarMarks.userId, 'me'));
+      const alarms = await db.select().from(s.alarms).where(eq(s.alarms.userId, 'me'));
+      const notes = await db.select().from(s.notes).where(eq(s.notes.userId, 'me'));
+      const health = await db.select().from(s.healthLogs).where(eq(s.healthLogs.userId, 'me'));
+      const mocks = await db.select().from(s.mockTests).where(eq(s.mockTests.userId, 'me'));
       const initial = makeInitialState();
       return {
         settings: settings ? { examName: settings.examName, examDate: settings.examDate, studyTime: settings.studyTime, alarmEnabled: settings.alarmEnabled, alarmDays: settings.alarmDays, snoozeMinutes: settings.snoozeMinutes, focusMode: settings.focusMode, pomodoroMin: settings.pomodoroMin, shortBreakMin: settings.shortBreakMin, longBreakMin: settings.longBreakMin, streakFreezes: settings.streakFreezes, frozenDates: settings.frozenDates } : initial.settings,
