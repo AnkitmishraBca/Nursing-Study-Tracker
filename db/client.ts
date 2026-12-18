@@ -1,57 +1,47 @@
-import { drizzle } from 'drizzle-orm/postgres-js';
-import postgres from 'postgres';
+import { Pool } from 'pg';
+import { drizzle } from 'drizzle-orm/node-postgres';
+import { attachDatabasePool } from '@vercel/functions';
 import * as schema from './schema';
 
-const url = process.env.DATABASE_URL;
-const looksReal = Boolean(url && url.startsWith('postgres') && !url.includes('[') && !url.includes('<'));
+const connectionString = process.env.DATABASE_URL;
+const looksReal = Boolean(connectionString && connectionString.startsWith('postgres') && !connectionString.includes('[') && !connectionString.includes('<'));
 
-/** Cloud sync stays off until a real pooler URL is present. Local mode needs zero setup. */
+/** Cloud sync stays off until a real Supabase PostgreSQL URL is present. */
 export const isDbConfigured = looksReal;
 
-type PgClient = ReturnType<typeof postgres>;
-function createClient(): PgClient {
-  return postgres(url!, {
-    prepare: false, // required for Supabase transaction pooler
-    ssl: 'require', // encrypt the PostgreSQL connection to Supabase
-    max: 1,
-    connect_timeout: 5,
-    idle_timeout: 5,
-    max_lifetime: 60,
-    keep_alive: 5,
-    fetch_types: false,
-  });
-}
-
-let client: PgClient | null = null;
-function getClient(): PgClient {
-  client ??= createClient();
-  return client;
-}
-function createDb() { return drizzle(getClient(), { schema }); }
-let instance: ReturnType<typeof createDb> | null = null;
-
-function getDbInstance() {
-  if (!instance) instance = createDb();
-  return instance;
-}
-
-export type Database = ReturnType<typeof getDbInstance>;
 export class DatabaseTimeoutError extends Error {
   constructor(message: string) { super(message); this.name = 'DatabaseTimeoutError'; }
 }
 
-export function getDb(): Database | null {
-  if (!isDbConfigured) return null;
-  return getDbInstance();
+/**
+ * node-postgres does not pipeline concurrent SQL statements like postgres.js.
+ * Reuse a small module-scope pool in Fluid Compute and let Vercel close idle
+ * connections before an instance is suspended.
+ */
+const pool = isDbConfigured ? new Pool({
+  connectionString,
+  max: 3,
+  idleTimeoutMillis: 5_000,
+  connectionTimeoutMillis: 5_000,
+  keepAlive: true,
+  keepAliveInitialDelayMillis: 5_000,
+  statement_timeout: 12_000,
+  ssl: { rejectUnauthorized: false },
+}) : null;
+
+if (pool) {
+  pool.on('error', (error: NodeJS.ErrnoException) => {
+    // Avoid logging DATABASE_URL or credentials; retain the useful network code.
+    console.error('[db] idle pool client error', error.code ?? error.name, error.message);
+  });
+  attachDatabasePool(pool);
 }
 
-/** Force-close the pooled socket and drop the cached Drizzle wrapper. */
-export async function recycleDbClient(): Promise<void> {
-  const old = client;
-  client = null;
-  instance = null;
-  if (!old) return;
-  try { await old.end({ timeout: 0 }); } catch { /* already closed / dead socket */ }
+const db = pool ? drizzle(pool, { schema }) : null;
+export type Database = NonNullable<typeof db>;
+
+export function getDb(): Database | null {
+  return db;
 }
 
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
@@ -64,56 +54,45 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
   ]).finally(() => clearTimeout(timer!));
 }
 
-function isRetryableConnectionError(error: unknown): boolean {
-  if (error instanceof DatabaseTimeoutError) return true;
-  const parts: string[] = [];
+function errorText(error: unknown): string {
+  const pieces: string[] = [];
   let current: unknown = error;
   for (let depth = 0; current && depth < 4; depth += 1) {
     if (typeof current === 'object') {
-      const item = current as { code?: unknown; message?: unknown; cause?: unknown };
-      if (item.code) parts.push(String(item.code));
-      if (item.message) parts.push(String(item.message));
-      current = item.cause;
+      const value = current as { code?: unknown; message?: unknown; cause?: unknown };
+      if (value.code) pieces.push(String(value.code));
+      if (value.message) pieces.push(String(value.message));
+      current = value.cause;
     } else {
-      parts.push(String(current));
+      pieces.push(String(current));
       break;
     }
   }
-  return /CONNECTION_DESTROYED|CONNECTION_CLOSED|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|connection terminated|database liveness check timed out|database operation timed out/i.test(parts.join(' '));
+  return pieces.join(' ');
 }
 
-const retryDelay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+function isRetryable(error: unknown): boolean {
+  return error instanceof DatabaseTimeoutError || /CONNECTION_DESTROYED|CONNECTION_CLOSED|ECONNRESET|ECONNREFUSED|EPIPE|ETIMEDOUT|socket hang up|connection terminated|connection timeout|server closed the connection|08[0-9A-Z]{3}|57P01/i.test(errorText(error));
+}
 
-/**
- * State sync gets a fresh one-request postgres.js client. This avoids reusing a
- * socket across Vercel suspension and keeps concurrent state requests from sharing
- * a max:1 connection. Transient connection/timeout errors retry once on a new client.
- */
-export async function runWithDb<T>(operation: (db: Database) => Promise<T>): Promise<T> {
-  if (!isDbConfigured) throw new Error('DATABASE_URL is not configured');
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** Liveness preflight + bounded operation, retrying one time on transient network failures. */
+export async function runWithDb<T>(operation: (database: Database) => Promise<T>): Promise<T> {
+  if (!pool || !db) throw new Error('DATABASE_URL is not configured');
   let lastError: unknown;
-  const deadline = Date.now() + 13_000;
+  const deadline = Date.now() + 17_500;
+
   for (let attempt = 0; attempt < 2; attempt += 1) {
-    let attemptClient: PgClient | null = null;
-    let retrying = false;
     try {
       const remaining = () => Math.max(1, deadline - Date.now());
-      // State requests use a fresh, single-use client so a socket retained across
-      // Vercel suspension cannot be reused. Preflight and app queries share it.
-      attemptClient = createClient();
-      const db = drizzle(attemptClient, { schema });
-      await withTimeout(attemptClient`SELECT 1`.then(() => undefined), Math.min(4000, remaining()), 'Database liveness check');
-      return await withTimeout(operation(db), Math.min(7000, remaining()), 'Database operation');
+      await withTimeout(pool.query('SELECT 1').then(() => undefined), Math.min(5_000, remaining()), 'Database liveness check');
+      return await withTimeout(operation(db), Math.min(12_000, remaining()), 'Database operation');
     } catch (error) {
       lastError = error;
-      if (!isRetryableConnectionError(error) || attempt === 1) break;
-      retrying = true;
-    } finally {
-      if (attemptClient) {
-        try { await attemptClient.end({ timeout: 0 }); } catch { /* connection already failed */ }
-      }
+      if (!isRetryable(error) || attempt === 1 || Date.now() >= deadline) break;
+      await pause(250);
     }
-    if (retrying) await retryDelay(200);
   }
   if (lastError instanceof Error) throw lastError;
   throw new Error('Database operation failed');
