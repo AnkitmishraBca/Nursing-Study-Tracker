@@ -92,6 +92,9 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const latestStateRef = useRef(state);
   const saveVersionRef = useRef(0);
   const inFlightRef = useRef(0);
+  const saveInProgressRef = useRef(false);
+  const queuedSaveRef = useRef(false);
+  const lastKeepaliveVersionRef = useRef<number | null>(null);
   const debounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const saveRef = useRef<(keepalive: boolean) => void>(() => {});
   const snoozeUntilRef = useRef<number | null>(null);
@@ -192,14 +195,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     if (!CLOUD_SYNC || !dirtyRef.current) return;
     const snapshot = latestStateRef.current;
     const version = saveVersionRef.current;
+
+    // One normal full-snapshot replacement at a time. pagehide/beforeunload can
+    // emit multiple events, so send at most one keepalive copy per state version.
+    if (!keepalive && saveInProgressRef.current) {
+      queuedSaveRef.current = true;
+      return;
+    }
+    if (keepalive && lastKeepaliveVersionRef.current === version) return;
+    if (keepalive) lastKeepaliveVersionRef.current = version;
+
+    const ownsSaveSlot = !saveInProgressRef.current;
+    if (ownsSaveSlot) saveInProgressRef.current = true;
     inFlightRef.current += 1;
+    const body = JSON.stringify(snapshot);
     void fetch('/api/state', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(snapshot),
+      body,
       ...(keepalive ? { keepalive: true } : {}),
-    }).then((response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    }).then(async (response) => {
+      if (!response.ok) {
+        const detail = await response.json().catch(() => null) as { error?: string } | null;
+        throw new Error(detail?.error ?? `HTTP ${response.status}`);
+      }
       if (saveVersionRef.current === version) {
         dirtyRef.current = false;
         setSyncStatus('cloud');
@@ -208,8 +227,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       if (saveVersionRef.current === version) setSyncStatus('error');
     }).finally(() => {
       inFlightRef.current = Math.max(0, inFlightRef.current - 1);
-      // If edits landed during the request, schedule the newest snapshot too.
-      if (dirtyRef.current && saveVersionRef.current !== version && ready) {
+      if (ownsSaveSlot) saveInProgressRef.current = false;
+      const hasNewerState = dirtyRef.current && saveVersionRef.current !== version;
+      if ((hasNewerState || queuedSaveRef.current) && dirtyRef.current && ready) {
+        queuedSaveRef.current = false;
         if (debounceRef.current) clearTimeout(debounceRef.current);
         debounceRef.current = setTimeout(() => saveSnapshotRef.current(false), 250);
       }
@@ -272,15 +293,13 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     dirtyRef.current = true;
     saveVersionRef.current += 1;
     if (CLOUD_SYNC) setSyncStatus('saving');
-    setState((prev) => {
-      const next = structuredClone(prev) as AppState;
-      recipe(next);
-      next.stats = recalcStats(next);
-      // Keep the unload flush snapshot current even before effects run.
-      latestStateRef.current = next;
-      stateRef.current = next;
-      return next;
-    });
+    // Update the refs synchronously so an immediate pagehide flush has the newest state.
+    const next = structuredClone(latestStateRef.current) as AppState;
+    recipe(next);
+    next.stats = recalcStats(next);
+    latestStateRef.current = next;
+    stateRef.current = next;
+    setState(next);
   }, []);
 
   // ---------- timer ----------
